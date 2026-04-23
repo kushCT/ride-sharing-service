@@ -172,3 +172,173 @@ REQUESTED ──→ ASSIGNED ──→ IN_PROGRESS ──→ COMPLETED
 4. Results are **sorted nearest-first**
 
 If no drivers pass all filters, the ride request returns `null`.
+
+# Ride Sharing Service — APIs & Data Model
+---
+
+## APIs
+
+### 1. Ride Request
+`POST /rides`
+
+**Request**
+```json
+{
+  "rider_id": "string",
+  "pickup_location": { "lat": 12.9716, "lon": 77.5946 },
+  "destination": { "lat": 12.9352, "lon": 77.6245 },
+  "vehicle_type": "mini | sedan | suv",
+  "payment_method": "card | cash | wallet",
+  "idempotency_key": "unique-key"
+}
+```
+**Response**
+```json
+{ "ride_id": "uuid", "status": "SEARCHING" }
+```
+
+---
+
+### 2. Fare Estimation
+`POST /rides/fare-estimate`
+
+**Request**
+```json
+{
+  "pickup_location": { "lat": 12.9716, "lon": 77.5946 },
+  "destination": { "lat": 12.9352, "lon": 77.6245 },
+  "vehicle_type": "mini"
+}
+```
+**Response**
+```json
+{
+  "estimate_id": "uuid",
+  "estimated_fare": 180,
+  "surge_multiplier": 1.5,
+  "valid_till": "timestamp"
+}
+```
+
+---
+
+### 3. Confirm Ride
+`POST /rides/confirm`
+> Triggers async dispatch via Kafka/queue.
+
+**Request**
+```json
+{
+  "rider_id": "string",
+  "estimate_id": "uuid",
+  "payment_method": "card",
+  "idempotency_key": "unique-key"
+}
+```
+**Response**
+```json
+{ "ride_id": "uuid", "status": "SEARCHING" }
+```
+
+---
+
+### 4. Driver Accept
+`POST /drivers/{driver_id}/accept`
+
+**Request**
+```json
+{ "ride_id": "uuid" }
+```
+**Response**
+```json
+{ "status": "ACCEPTED" }
+```
+
+---
+
+### 5. Driver Location Update
+`POST /drivers/{driver_id}/location`
+> 1–2 updates/sec. Writes to Redis (GEOADD) and optionally Kafka.
+
+**Request**
+```json
+{ "lat": 12.9716, "lon": 77.5946, "timestamp": 1710000000 }
+```
+**Response**
+```json
+{ "status": "OK" }
+```
+
+---
+
+### 6. Cancel Ride
+`POST /rides/{ride_id}/cancel`
+
+**Request**
+```json
+{ "cancelled_by": "rider | driver", "reason": "string" }
+```
+**Response**
+```json
+{ "status": "CANCELLED" }
+```
+
+---
+
+### 7. Payment
+`POST /payments/charge`
+
+**Request**
+```json
+{ "ride_id": "uuid", "amount": 200, "payment_method": "card" }
+```
+**Response**
+```json
+{ "status": "SUCCESS", "transaction_id": "txn_123" }
+```
+
+---
+
+## Event-Driven Flow
+
+| Event | Payload |
+|---|---|
+| `RIDE_REQUESTED` | `ride_id`, `pickup_location`, `vehicle_type` |
+| `DRIVER_ASSIGNED` | `ride_id`, `driver_id` |
+| `RIDE_COMPLETED` | `ride_id`, `fare` |
+
+---
+
+## ERD
+
+### Trip
+| Field | Notes |
+|---|---|
+| `id` | PK |
+| `rider_id` | |
+| `driver_id` | |
+| `status` | `SEARCHING`, `ASSIGNED`, `ONGOING`, `COMPLETED`, `CANCELLED` |
+| `pickup_lat`, `pickup_lon` | |
+| `drop_lat`, `drop_lon` | |
+| `fare` | |
+| `surge_multiplier` | |
+| `created_at`, `updated_at` | |
+
+### Driver
+| Field | Notes |
+|---|---|
+| `id` | PK |
+| `status` | `ONLINE`, `OFFLINE`, `BUSY` |
+| `rating` | |
+| `vehicle_type` | |
+| `region` | |
+| `last_lat`, `last_lon`, `last_updated_at` | |
+
+### RideRequest
+| Field | Notes |
+|---|---|
+| `id` | PK |
+| `rider_id` | |
+| `estimate_id` | |
+| `status` | `INITIATED`, `SEARCHING`, `EXPIRED` |
+| `created_at` | |
