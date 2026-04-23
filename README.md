@@ -342,3 +342,149 @@ If no drivers pass all filters, the ride request returns `null`.
 | `estimate_id` | |
 | `status` | `INITIATED`, `SEARCHING`, `EXPIRED` |
 | `created_at` | |
+
+# Resilience Plan
+
+## 1. Retries
+- Apply to: driver notification, payment, downstream service calls
+- Strategy: Exponential Backoff + Jitter — max 3–5 retries, 200–500ms timeout per attempt
+- On exhausted retries → move to next driver, never block
+
+## 2. Backpressure
+- Ride requests → Kafka queue → Dispatch consumes at safe rate
+- Rate limit at API Gateway (per user/IP)
+- Load shed under overload: return `SYSTEM_OVERLOADED` with `retry_after`
+- Adaptive dispatch: reduce search radius and retry count under stress
+
+## 3. Circuit Breakers
+Apply to: Payment, Notification, external APIs.
+
+| State | Behavior |
+|---|---|
+| CLOSED | Normal operation |
+| OPEN | Fail fast, skip calls |
+| HALF-OPEN | Test if dependency recovered |
+
+On payment circuit open → mark ride `PAYMENT_PENDING`, retry async later.
+
+## 4. Failure Modes
+
+**Driver accept race condition** — two drivers accept same ride
+```sql
+UPDATE trip SET driver_id = ? WHERE id = ? AND driver_id IS NULL;
+```
+Only one write wins.
+
+**Driver not responding** — wait 5s, timeout, move to next driver
+
+**Redis down** — fall back to DB region-based driver lookup, or return `NO_DRIVERS_AVAILABLE`
+
+**Payment failure** — mark `PAYMENT_PENDING`, retry via queue, notify user
+
+**Dispatch service down** — Kafka retains events, auto-recovers on restart
+
+**Network partition** — driver marked offline after no heartbeat (10–15s), use Redis TTL
+
+## 5. Idempotency
+Store `idempotency_key` with a unique constraint to prevent duplicate rides and payments.
+```sql
+UNIQUE (rider_id, idempotency_key)
+```
+
+## 6. Timeouts
+
+| Call | Timeout |
+|---|---|
+| Driver notify | 200–300ms |
+| Payment | 500–800ms |
+| Redis query | < 50ms |
+
+## 7. Graceful Degradation
+Under high load: disable surge recalculation, serve cached fare, reduce driver search radius, surface "High demand" message to user.
+
+## 8. Observability
+- **Metrics**: ride request latency, driver match time, retry count, failure rate
+- **Alerts**: high dispatch latency, payment failure spike
+- **Tools**: Prometheus + Grafana, Jaeger (distributed tracing)
+
+
+# Bonus Feature
+
+## Multi-Hop Ride Pooling
+
+**Problem** — Current pooling only matches riders at request time, causing low match rates and high detours.
+
+**Idea** — A single trip picks up and drops multiple riders in an optimized order, dynamically adjusting route in real-time.
+```
+A → C → B → D
+```
+
+---
+
+### APIs
+
+**Create Pool Ride** `POST /rides/pool`
+```json
+{
+  "rider_id": "r1",
+  "pickup": { "lat": 12.97, "lon": 77.59 },
+  "destination": { "lat": 12.93, "lon": 77.62 },
+  "max_detour_minutes": 5
+}
+```
+
+**Join Existing Pool** `POST /rides/{ride_id}/join`
+```json
+{ "rider_id": "r2", "pickup": {}, "destination": {} }
+```
+
+**Get Route Plan** `GET /rides/{ride_id}/route`
+```json
+{
+  "stops": [
+    { "type": "pickup", "rider_id": "r1" },
+    { "type": "pickup", "rider_id": "r2" },
+    { "type": "drop",   "rider_id": "r1" },
+    { "type": "drop",   "rider_id": "r2" }
+  ],
+  "estimated_time": 25
+}
+```
+
+---
+
+### Data Model
+
+**PoolTrip** — `id`, `driver_id`, `status`, `current_route_json`, `capacity`, `available_seats`, `created_at`
+
+**PoolRider** — `id`, `trip_id`, `rider_id`, `pickup_lat`, `pickup_lon`, `drop_lat`, `drop_lon`, `status`
+
+---
+
+### Matching Algorithm
+
+1. **Candidate Selection** — find active pool trips within 3–5 km via Redis
+2. **Feasibility Check** — simulate inserting new rider at all positions in existing route
+3. **Cost Function** — minimize `α·DetourTime + β·DistanceIncrease − γ·PoolEfficiency`
+4. **Accept/Reject** — if detour < threshold → join trip, else create new trip
+
+Route optimization uses greedy insertion + 2-opt, capped at 2–4 riders (TSP approximation).
+
+---
+
+### Resilience
+
+| Case | Handling |
+|---|---|
+| Route explosion | Cap max stops at 4–6 |
+| Rider cancels | Recompute route, adjust fare split |
+| Driver rejects pool | Fallback to solo ride |
+
+---
+
+### Pricing
+```
+Base Fare + Distance Share + Detour Discount
+```
+
+**Benefits** — higher driver utilization, cheaper rides, fewer vehicles on road.
